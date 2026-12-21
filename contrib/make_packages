@@ -37,7 +37,7 @@ export BUILD_TIME="$(LC_ALL=C TZ=UTC date +'%H:%M:%S' -d @$SOURCE_DATE_EPOCH)"
 #       All this means that downstream users of this script, such as the sdist build
 #       and the android apk build need to make sure these files get excluded.
 
-python3 -m pip install git+https://github.com/pshenmic/bls-signatures.git
+# Only stage the pinned dependencies. Native builds install their own BLS bindings.
 python3 -m pip install --no-compile --no-dependencies \
     -r "$CONTRIB"/deterministic-build/requirements.txt -t "$CONTRIB"/../packages
 
