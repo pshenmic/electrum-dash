@@ -73,6 +73,7 @@ datas += collect_data_files('trezorlib')
 datas += collect_data_files('safetlib')
 datas += collect_data_files('btchip')
 datas += collect_data_files('keepkeylib')
+datas += collect_data_files('charset_normalizer')
 
 # Add libusb so Trezor and Safe-T mini will work
 binaries = []

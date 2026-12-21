@@ -2,6 +2,7 @@
 set -ev
 
 export "CFLAGS=-I/usr/local/include -L/usr/local/lib"
+export ARCHFLAGS="-arch x86_64"
 export MACOSX_DEPLOYMENT_TARGET=10.13
 
 echo osx build version is $DASH_ELECTRUM_VERSION
@@ -26,6 +27,9 @@ $PIP_CMD install --no-warn-script-location 'x11_hash>=1.4'
 $PIP_CMD install --no-warn-script-location \
     -r contrib/deterministic-build/requirements-build-mac.txt
 
+# Fail early with the actual protobuf import error if the runtime is incompatible.
+python electrum_dash/paymentrequest_pb2.py
+
 export PATH="/usr/local/opt/gettext/bin:$PATH"
 ./contrib/make_locale
 find . -name '*.po' -delete
@@ -40,6 +44,12 @@ pyinstaller --clean \
     --name electrum-dash-$DASH_ELECTRUM_VERSION.bin \
     osx.spec
 
+# Exercise the frozen launcher without opening a wallet or connecting to a server.
+app="dist/Dash Electrum.app"
+test_dir=$(mktemp -d)
+trap 'rm -rf "$test_dir"' EXIT
+"$app/Contents/MacOS/electrum-dash-$DASH_ELECTRUM_VERSION.bin" version -o -D "$test_dir"
+
 sudo hdiutil create -fs HFS+ -volname "Dash Electrum" \
-    -srcfolder dist/Dash\ Electrum.app \
+    -srcfolder "$app" \
     dist/Dash-Electrum-$DASH_ELECTRUM_VERSION-macosx.dmg
