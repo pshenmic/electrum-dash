@@ -49,7 +49,7 @@ from .bitcoin import (TYPE_ADDRESS, TYPE_SCRIPT, hash_160,
                       construct_script)
 from .crypto import sha256d
 from .dash_tx import (ProTxBase, read_extra_payload, serialize_extra_payload,
-                      to_varbytes, DashTxError)
+                      to_varbytes, DashTxError, SPEC_ASSETUNLOCK_TX)
 from .logging import get_logger
 
 if TYPE_CHECKING:
@@ -819,7 +819,13 @@ class Transaction:
             except UnknownTxinType:
                 # we might not know how to construct scriptSig for some scripts
                 return None
-            self._cached_txid = bh2u(sha256d(bfh(ser))[::-1])
+            raw = bfh(ser)
+            if self.tx_type == SPEC_ASSETUNLOCK_TX and self.extra_payload.version >= 2:
+                # Core v24 keeps the txid stable when a withdrawal is re-signed.
+                # Zero requestedHeight, quorumHash and quorumSig only for hashing.
+                quorum_info_size = 4 + 32 + 96
+                raw = raw[:-quorum_info_size] + bytes(quorum_info_size)
+            self._cached_txid = bh2u(sha256d(raw)[::-1])
         return self._cached_txid
 
     def add_info_from_wallet(self, wallet: 'Abstract_Wallet', **kwargs) -> None:
