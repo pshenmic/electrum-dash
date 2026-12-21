@@ -1,8 +1,8 @@
 import re
 
 
-ELECTRUM_VERSION = '4.1.8.1' # version of the client package
-APK_VERSION = '4.1.8.1'      # read by buildozer.spec
+ELECTRUM_VERSION = '4.1.8.2' # version of the client package
+APK_VERSION = '4.1.8.2'      # read by buildozer.spec
 
 PROTOCOL_VERSION = '1.4.2'   # protocol version requested
 
