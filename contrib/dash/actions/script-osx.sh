@@ -6,7 +6,8 @@ export MACOSX_DEPLOYMENT_TARGET=10.13
 
 echo osx build version is $DASH_ELECTRUM_VERSION
 
-virtualenv -p python3.10 env
+# Use the python.org framework installed by install-osx.sh on the runner.
+/Library/Frameworks/Python.framework/Versions/3.10/bin/python3.10 -m venv env
 source env/bin/activate
 PIP_CMD="pip"
 
@@ -21,7 +22,7 @@ $PIP_CMD install --no-warn-script-location \
     -r contrib/deterministic-build/requirements-hw.txt
 $PIP_CMD install --no-warn-script-location \
     -r contrib/deterministic-build/requirements-binaries-mac.txt
-$PIP_CMD install --no-warn-script-location x11_hash>=1.4
+$PIP_CMD install --no-warn-script-location 'x11_hash>=1.4'
 $PIP_CMD install --no-warn-script-location \
     -r contrib/deterministic-build/requirements-build-mac.txt
 

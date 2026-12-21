@@ -41,7 +41,7 @@ rm -f libsecp256k1.0.dylib
 cp libsecp256k1/libsecp256k1.0.dylib .
 rm -rf libsecp256k1/ ${LSECP256K1_FILE} ${LSECP256K1_FILE}.sha256
 
-brew install gettext libtool automake pkg-config virtualenv gmp
+brew install gettext libtool automake pkg-config gmp
 
 echo "Building ZBar dylib..."
 rm -f libzbar.0.dylib
