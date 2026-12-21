@@ -579,12 +579,17 @@ class MNList(Logger):
                                      f' tx_type={cbtx.tx_type}')
                     return False
                 cbtx_extra = cbtx.extra_payload
-                if cbtx_extra.version > 3:
+                if cbtx_extra.height != height:
+                    self.logger.info('Unexpected coinbase height')
+                    return False
+                if cbtx_extra.version > 4:
                     self.logger.info(f'on_mnlistdiff: unsupported CbTx'
                                      f' cbtx_extra.version='
                                      f'{cbtx_extra.version}')
                     return False
             else:  # classical coinbase tx (disabled dip3)
+                if height > constants.net.DIP3_ACTIVATION_HEIGHT:
+                    return False
                 if self.load_mns:
                     self.protx_height = height
                     self.recent_list['protx_height'] = height
@@ -725,12 +730,17 @@ class MNList(Logger):
                                      f' tx_type={cbtx.tx_type}')
                     return False
                 cbtx_extra = cbtx.extra_payload
-                if cbtx_extra.version > 2:
+                if cbtx_extra.height != height:
+                    self.logger.info('Unexpected coinbase height')
+                    return False
+                if cbtx_extra.version > 4:
                     self.logger.info(f'on_protx_diff: unsupported CbTx'
                                      f' cbtx_extra.version='
                                      f'{cbtx_extra.version}')
                     return False
             else:  # classical coinbase tx (disabled dip3)
+                if height > constants.net.DIP3_ACTIVATION_HEIGHT:
+                    return False
                 self.protx_height = height
                 self.recent_list['protx_height'] = height
                 self.protx_state = MNList.DIP3_DISABLED

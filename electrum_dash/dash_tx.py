@@ -30,7 +30,7 @@ from enum import IntEnum
 from ipaddress import ip_address, IPv6Address
 from bls_py import bls
 
-from .util import bh2u, bfh, pack_varint
+from .util import bh2u, bfh
 from .bitcoin import COIN
 from .crypto import sha256d
 from .i18n import _
@@ -103,6 +103,34 @@ def read_uint16_nbo(vds):
 
 class DashTxError(Exception):
     """Thrown when there's a problem with Dash serialize/deserialize"""
+
+
+def read_net_info(vds):
+    from .transaction import SerializationError
+
+    # Retain all endpoints for hashing, including networks we cannot dial.
+    start = vds.read_cursor
+    if vds.read_uchar() != 1:
+        raise SerializationError('Unknown ExtNetInfo version')
+    ip, port, https_port = ip_address('::'), 0, None
+    previous = -1
+    for _ in range(vds.read_compact_size()):
+        purpose = vds.read_uchar()
+        if not previous < purpose <= 2:
+            raise SerializationError('Invalid ExtNetInfo purpose')
+        previous = purpose
+        for index in range(vds.read_compact_size()):
+            kind = vds.read_uchar()
+            if kind not in (1, 2):
+                raise SerializationError('Unknown ExtNetInfo address type')
+            network = vds.read_uchar() if kind == 1 else None
+            raw = vds.read_bytes(vds.read_compact_size())
+            endpoint_port = int.from_bytes(vds.read_bytes(2), 'big')
+            if purpose == 0 and index == 0 and network in (1, 2):
+                ip, port = ip_address(raw), endpoint_port
+            elif purpose == 2 and index == 0:
+                https_port = endpoint_port
+    return bytes(vds.input[start:vds.read_cursor]), ip, port, https_port
 
 
 class ProTxService (namedtuple('ProTxService', 'ip port')):
@@ -228,33 +256,25 @@ class ProTxBase:
             raise ValueError('__init__ works with all args or all kwargs')
 
     def _asdict(self):
-        d = {}
-        for f in self.__slots__:
-            v = getattr(self, f)
-            if isinstance(v, (bytes, bytearray)):
-                v = bh2u(v)
-            elif isinstance(v, TxOutPoint):
-                v = v._asdict()
-            d[f] = v
-        return d
+        def encode(value):
+            if isinstance(value, (bytes, bytearray)):
+                return bh2u(value)
+            if isinstance(value, (TxOutPoint, ProTxBase)):
+                return value._asdict()
+            if isinstance(value, (list, tuple)):
+                return [encode(item) for item in value]
+            return value
+
+        return {key: encode(getattr(self, key)) for key in self.__slots__}
 
     @classmethod
     def from_hex_str(cls, tx_type, hex_str):
         if tx_type == STANDARD_TX:
             return b''
-        spec_tx_class = SPEC_TX_HANDLERS.get(tx_type)
-        if not spec_tx_class:
-            return bfh(hex_str)
-        from .transaction import BCDataStream
-        vds = BCDataStream()
-        vds.write(bfh(hex_str))
-        read_method = getattr(spec_tx_class, 'read_vds', None)
-        if not read_method:
-            raise NotImplementedError('%s has no read_vds method' %
-                                      spec_tx_class)
-        extra_payload = read_method(vds)
-        assert isinstance(extra_payload, spec_tx_class)
-        return extra_payload
+        raw = bfh(hex_str)
+        if tx_type not in SPEC_TX_HANDLERS:
+            return raw
+        return _decode_payload(tx_type, raw)
 
     def to_hex_str(self):
         return bh2u(self.serialize())
@@ -854,10 +874,195 @@ class DashProUpRevTx(ProTxBase):
         self.payloadSig = bls_sig.serialize()
 
 
+def _fixed(data, size):
+    if len(data) != size:
+        raise DashTxError(f'Expected {size} bytes, got {len(data)}')
+    return data
+
+
+def _write_signatures(signatures):
+    return b''.join(_fixed(sig, 65) for sig in signatures)
+
+
+def _read_signatures(vds, count):
+    return [vds.read_bytes(65) for _ in range(count)]
+
+
+class PayoutShare(ProTxBase):
+    __slots__ = ('scriptPayout', 'reward')
+
+    @classmethod
+    def read_vds(cls, vds):
+        return cls(read_varbytes(vds), vds.read_uint16())
+
+    def serialize(self):
+        return to_varbytes(self.scriptPayout) + struct.pack('<H', self.reward)
+
+
+class CollateralShare(ProTxBase):
+    __slots__ = ('amount', 'scriptRefund', 'scriptReward', 'keyIDOwner')
+
+    @classmethod
+    def read_vds(cls, vds):
+        return cls(vds.read_int64(), read_varbytes(vds), read_varbytes(vds),
+                   vds.read_bytes(20))
+
+    def serialize(self):
+        return (struct.pack('<q', self.amount) + to_varbytes(self.scriptRefund)
+                + to_varbytes(self.scriptReward) + _fixed(self.keyIDOwner, 20))
+
+
+def _write_shares(entries):
+    # Core uses uint8 counts here, not CompactSize.
+    return struct.pack('B', len(entries)) + b''.join(e.serialize() for e in entries)
+
+
+def _read_payouts(vds):
+    return [PayoutShare.read_vds(vds) for _ in range(vds.read_uchar())]
+
+
+class _ProviderPayload(ProTxBase):
+    """Provider payloads supported for reading and displaying wallet history."""
+
+    def __str__(self):
+        return '\n'.join(f'{key}: {value}' for key, value in self._asdict().items())
+
+    def update_before_sign(self, *args, **kwargs):
+        raise DashTxError('Creating this provider transaction is not supported')
+
+
+class DashProRegTxV3(_ProviderPayload):
+    __slots__ = ('version type mode collateralOutpoint netInfo KeyIdOwner '
+                 'PubKeyOperator KeyIdVoting operatorReward payouts shares '
+                 'joinSigs earlyPeriodBlocks earlyPenalty inputsHash '
+                 'platformNodeID payloadSig').split()
+
+    @classmethod
+    def read_vds(cls, vds):
+        version, mn_type, mode = vds.read_uint16(), vds.read_uint16(), vds.read_uint16()
+        collateral = read_outpoint(vds)
+        net_info = read_net_info(vds)[0]
+        owner, operator, voting = vds.read_bytes(20), vds.read_bytes(48), vds.read_bytes(20)
+        reward = vds.read_uint16()
+        payouts = _read_payouts(vds)
+        shares = [CollateralShare.read_vds(vds) for _ in range(vds.read_uchar())]
+        # Join signatures follow the entire share table without a second count.
+        signatures = _read_signatures(vds, len(shares))
+        return cls(version, mn_type, mode, collateral, net_info, owner, operator,
+                   voting, reward, payouts, shares, signatures, vds.read_uint32(),
+                   vds.read_int64(), vds.read_bytes(32),
+                   vds.read_bytes(20) if mn_type == 1 else b'', read_varbytes(vds))
+
+    def serialize(self, full=True):
+        if len(self.joinSigs) != len(self.shares):
+            raise DashTxError('Expected one join signature per collateral share')
+        return (struct.pack('<HHH', self.version, self.type, self.mode)
+                + self.collateralOutpoint.serialize() + self.netInfo
+                + _fixed(self.KeyIdOwner, 20) + _fixed(self.PubKeyOperator, 48)
+                + _fixed(self.KeyIdVoting, 20) + struct.pack('<H', self.operatorReward)
+                + _write_shares(self.payouts) + _write_shares(self.shares)
+                + _write_signatures(self.joinSigs)
+                + struct.pack('<Iq', self.earlyPeriodBlocks, self.earlyPenalty)
+                + _fixed(self.inputsHash, 32)
+                + (_fixed(self.platformNodeID, 20) if self.type == 1 else b'')
+                + (to_varbytes(self.payloadSig) if full else b''))
+
+
+class DashProUpServTxV3(_ProviderPayload):
+    __slots__ = ('version mn_type proTxHash netInfo scriptOperatorPayout '
+                 'inputsHash platformNodeID payloadSig').split()
+
+    @classmethod
+    def read_vds(cls, vds):
+        version, mn_type = vds.read_uint16(), vds.read_uint16()
+        return cls(version, mn_type, vds.read_bytes(32), read_net_info(vds)[0],
+                   read_varbytes(vds), vds.read_bytes(32),
+                   vds.read_bytes(20) if mn_type == 1 else b'', vds.read_bytes(96))
+
+    def serialize(self, full=True):
+        return (struct.pack('<HH', self.version, self.mn_type)
+                + _fixed(self.proTxHash, 32) + self.netInfo
+                + to_varbytes(self.scriptOperatorPayout) + _fixed(self.inputsHash, 32)
+                + (_fixed(self.platformNodeID, 20) if self.mn_type == 1 else b'')
+                + (_fixed(self.payloadSig, 96) if full else b''))
+
+
+class DashProUpRegTxV3(_ProviderPayload):
+    __slots__ = ('version proTxHash mode PubKeyOperator KeyIdVoting payouts '
+                 'inputsHash payloadSig').split()
+
+    @classmethod
+    def read_vds(cls, vds):
+        return cls(vds.read_uint16(), vds.read_bytes(32), vds.read_uint16(),
+                   vds.read_bytes(48), vds.read_bytes(20), _read_payouts(vds),
+                   vds.read_bytes(32), read_varbytes(vds))
+
+    def serialize(self, full=True):
+        return (struct.pack('<H', self.version) + _fixed(self.proTxHash, 32)
+                + struct.pack('<H', self.mode) + _fixed(self.PubKeyOperator, 48)
+                + _fixed(self.KeyIdVoting, 20) + _write_shares(self.payouts)
+                + _fixed(self.inputsHash, 32)
+                + (to_varbytes(self.payloadSig) if full else b''))
+
+
+class DashProDisTx(_ProviderPayload):
+    __slots__ = ('version', 'proTxHash', 'actorIndex', 'signatures')
+
+    @classmethod
+    def read_vds(cls, vds):
+        return cls(vds.read_uint16(), vds.read_bytes(32), vds.read_uint16(),
+                   _read_signatures(vds, vds.read_uchar()))
+
+    def serialize(self):
+        return (struct.pack('<H', self.version) + _fixed(self.proTxHash, 32)
+                + struct.pack('<HB', self.actorIndex, len(self.signatures))
+                + _write_signatures(self.signatures))
+
+
+class DashProUpShareTx(_ProviderPayload):
+    __slots__ = ('version', 'proTxHash', 'shareIndex', 'scriptReward',
+                 'inputsHash', 'payloadSig')
+
+    @classmethod
+    def read_vds(cls, vds):
+        return cls(vds.read_uint16(), vds.read_bytes(32), vds.read_uint16(),
+                   read_varbytes(vds), vds.read_bytes(32), read_varbytes(vds))
+
+    def serialize(self, full=True):
+        return (struct.pack('<H', self.version) + _fixed(self.proTxHash, 32)
+                + struct.pack('<H', self.shareIndex) + to_varbytes(self.scriptReward)
+                + _fixed(self.inputsHash, 32)
+                + (to_varbytes(self.payloadSig) if full else b''))
+
+
+class DashProUpSharedRegTx(_ProviderPayload):
+    __slots__ = ('version proTxHash PubKeyOperator KeyIdVoting inputsHash '
+                 'signatures').split()
+
+    @classmethod
+    def read_vds(cls, vds):
+        return cls(vds.read_uint16(), vds.read_bytes(32), vds.read_bytes(48),
+                   vds.read_bytes(20), vds.read_bytes(32),
+                   _read_signatures(vds, vds.read_uchar()))
+
+    def serialize(self, full=True):
+        return (struct.pack('<H', self.version) + _fixed(self.proTxHash, 32)
+                + _fixed(self.PubKeyOperator, 48) + _fixed(self.KeyIdVoting, 20)
+                + _fixed(self.inputsHash, 32)
+                + (struct.pack('B', len(self.signatures))
+                   + _write_signatures(self.signatures) if full else b''))
+
+
 class DashCbTx(ProTxBase):
     '''Class representing DIP4 coinbase special tx'''
 
-    __slots__ = ('version height merkleRootMNList merkleRootQuorums bestCLHeightDiff bestCLSignature assetLockedAmount').split()
+    __slots__ = ('version height merkleRootMNList merkleRootQuorums bestCLHeightDiff bestCLSignature assetLockedAmount merkleRootAssetUnlocks').split()
+
+    def _asdict(self):
+        data = super()._asdict()
+        if self.version < 4:
+            del data['merkleRootAssetUnlocks']
+        return data
 
     def __str__(self):
         res = (
@@ -874,6 +1079,8 @@ class DashCbTx(ProTxBase):
             res += f"bestCLSignature: {bh2u(self.bestCLSignature[::-1])}\n"
             res += f"assetLockedAmount: {self.assetLockedAmount}\n"
 
+        if self.version >= 4:
+            res += f"merkleRootAssetUnlocks: {bh2u(self.merkleRootAssetUnlocks[::-1])}\n"
         return res
 
     def serialize(self):
@@ -889,11 +1096,15 @@ class DashCbTx(ProTxBase):
                 f'{len(self.merkleRootQuorums)} not 32'
             res += self.merkleRootQuorums               # merkleRootMNList
         if self.version > 2:
-            res += pack_varint(self.bestCLHeightDiff)   # bestCLHeightDiff
+            res += to_compact_size(self.bestCLHeightDiff)   # bestCLHeightDiff
             assert len(self.bestCLSignature) == 96, \
                 f'{len(self.bestCLSignature)} not 96'
             res += self.bestCLSignature                 # bestCLSignature
             res += struct.pack('<q', self.assetLockedAmount)  # assetLockedAmount
+        if self.version >= 4:
+            if len(self.merkleRootAssetUnlocks) != 32:
+                raise DashTxError('Invalid asset unlock Merkle root')
+            res += self.merkleRootAssetUnlocks
         return res
 
     @classmethod
@@ -908,11 +1119,13 @@ class DashCbTx(ProTxBase):
         if version > 1:
             merkleRootQuorums = vds.read_bytes(32)
         if version > 2:
-            bestCLHeightDiff = vds.read_varint()
+            bestCLHeightDiff = vds.read_compact_size()
             bestCLSignature = vds.read_bytes(96)
             assetLockedAmount = vds.read_uint64()
+        merkleRootAssetUnlocks = vds.read_bytes(32) if version >= 4 else b''
         return DashCbTx(version, height, merkleRootMNList, merkleRootQuorums,
-                        bestCLHeightDiff, bestCLSignature, assetLockedAmount)
+                        bestCLHeightDiff, bestCLSignature, assetLockedAmount,
+                        merkleRootAssetUnlocks)
 
 
 class AssetLockTx(ProTxBase):
@@ -922,7 +1135,7 @@ class AssetLockTx(ProTxBase):
 
     def __init__(self, version, count, creditOutputs):
         self.version = version            # version (uint8_t)
-        self.count = count                # count (uint8_t)
+        self.count = count                # CompactSize
         self.creditOutputs = creditOutputs  # List of tx outpoint (value, scriptPubKey)
 
     def __str__(self):
@@ -942,7 +1155,9 @@ class AssetLockTx(ProTxBase):
     def serialize(self):
         res = b''
         res += struct.pack('<B', self.version)     # version (uint8_t)
-        res += struct.pack('<B', self.count)       # count (uint8_t)
+        if self.count != len(self.creditOutputs):
+            raise DashTxError('Asset lock credit output count mismatch')
+        res += to_compact_size(self.count)
         for value, scriptPubKey in self.creditOutputs:
             res += struct.pack('<q', value)        # credit outputs value  (int64)
             res += to_varbytes(scriptPubKey)     # scriptPubKey (as varbytes)
@@ -951,7 +1166,7 @@ class AssetLockTx(ProTxBase):
     @classmethod
     def read_vds(cls, vds):
         version = vds.read_uchar()                   # version (uint8_t)
-        count = vds.read_uchar()                     # count (uint8_t)
+        count = vds.read_compact_size()
         creditOutputs = []
         for _ in range(count):
             value = vds.read_int64()                 # credit outputs value (int64)
@@ -1013,6 +1228,9 @@ SPEC_PRO_UP_REV_TX = 4
 SPEC_CB_TX = 5
 SPEC_ASSETLOCK_TX = 8
 SPEC_ASSETUNLOCK_TX = 9
+SPEC_PRO_DIS_TX = 10
+SPEC_PRO_UP_SHARE_TX = 11
+SPEC_PRO_UP_SHARED_REG_TX = 12
 
 
 SPEC_TX_HANDLERS = {
@@ -1023,6 +1241,9 @@ SPEC_TX_HANDLERS = {
     SPEC_CB_TX: DashCbTx,
     SPEC_ASSETLOCK_TX: AssetLockTx,
     SPEC_ASSETUNLOCK_TX: AssetUnlockTx,
+    SPEC_PRO_DIS_TX: DashProDisTx,
+    SPEC_PRO_UP_SHARE_TX: DashProUpShareTx,
+    SPEC_PRO_UP_SHARED_REG_TX: DashProUpSharedRegTx,
 }
 
 
@@ -1048,6 +1269,9 @@ SPEC_TX_NAMES = {
     SPEC_CB_TX: 'CbTx',
     SPEC_ASSETLOCK_TX: 'AssetLockTx',
     SPEC_ASSETUNLOCK_TX: 'AssetUnlockTx',
+    SPEC_PRO_DIS_TX: 'ProDisTx',
+    SPEC_PRO_UP_SHARE_TX: 'ProUpShareTx',
+    SPEC_PRO_UP_SHARED_REG_TX: 'ProUpSharedRegTx',
 
     # as tx_type is uint16, can make PrivateSend types >= 65536
     PSTxTypes.NEW_DENOMS: 'PS New Denoms',
@@ -1061,24 +1285,44 @@ SPEC_TX_NAMES = {
 }
 
 
+# Revocations keep the same layout in version 3.
+_PROVIDER_V3 = {
+    SPEC_PRO_REG_TX: DashProRegTxV3,
+    SPEC_PRO_UP_SERV_TX: DashProUpServTxV3,
+    SPEC_PRO_UP_REG_TX: DashProUpRegTxV3,
+    SPEC_PRO_UP_REV_TX: DashProUpRevTx,
+}
+
+
+def _payload_class(tx_type, version):
+    if tx_type in _PROVIDER_V3:
+        if version == 3:
+            return _PROVIDER_V3[tx_type]
+        if version not in (1, 2):
+            raise DashTxError(f'Unsupported provider payload version {version}')
+    if tx_type in (SPEC_PRO_DIS_TX, SPEC_PRO_UP_SHARE_TX, SPEC_PRO_UP_SHARED_REG_TX):
+        if version != 1:
+            raise DashTxError(f'Unsupported shared masternode payload version {version}')
+    return SPEC_TX_HANDLERS.get(tx_type)
+
+
+def _decode_payload(tx_type, raw):
+    from .transaction import BCDataStream
+
+    # Limit the decoder to the declared payload even inside a larger P2P message.
+    vds = BCDataStream()
+    vds.clear_and_set_bytes(raw)
+    handler = _payload_class(tx_type, int.from_bytes(raw[:2], 'little'))
+    if handler is None:
+        raise DashTxError(f'Unknown tx type {tx_type}')
+    payload = handler.read_vds(vds)
+    if vds.can_read_more():
+        raise DashTxError(f'Trailing bytes in type {tx_type} payload')
+    return payload
+
+
 def read_extra_payload(vds, tx_type):
-    if tx_type:
-        extra_payload_size = vds.read_compact_size()
-        end = vds.read_cursor + extra_payload_size
-        spec_tx_class = SPEC_TX_HANDLERS.get(tx_type)
-        if spec_tx_class:
-            read_method = getattr(spec_tx_class, 'read_vds', None)
-            if not read_method:
-                raise NotImplementedError('%s has no read_vds method' %
-                                          spec_tx_class)
-            extra_payload = read_method(vds)
-            assert isinstance(extra_payload, spec_tx_class)
-        else:
-            raise DashTxError(f'Unkonwn tx type {tx_type}')
-        assert vds.read_cursor == end
-    else:
-        extra_payload = b''
-    return extra_payload
+    return _decode_payload(tx_type, read_varbytes(vds)) if tx_type else b''
 
 
 def serialize_extra_payload(tx):
@@ -1087,7 +1331,7 @@ def serialize_extra_payload(tx):
         raise DashTxError('No special tx type set to serialize')
 
     extra = tx.extra_payload
-    spec_tx_class = SPEC_TX_HANDLERS.get(tx_type)
+    spec_tx_class = _payload_class(tx_type, getattr(extra, 'version', None))
     if not spec_tx_class:
         assert isinstance(extra, (bytes, bytearray))
         return extra

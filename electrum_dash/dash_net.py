@@ -686,10 +686,11 @@ class DashNet(Logger):
             if not height or height <= base_height + llmq_offset:
                 return
 
-        activation_height = constants.net.DIP3_ACTIVATION_HEIGHT
+        # Core can return the complete list from genesis. Verify that snapshot
+        # against the local header instead of replaying every historical diff.
         if base_height <= 1:
-            if height > activation_height:
-                height = activation_height + 1
+            if not get_mns:
+                height -= llmq_offset
         elif height - (base_height + llmq_offset) > CHUNK_SIZE:
             height = mn_list.calc_max_height(base_height, height)
         elif height - base_height > llmq_offset:

@@ -34,7 +34,7 @@ from .bitcoin import hash160_to_p2pkh, b58_address_to_hash160
 from .ecc import msg_magic
 from .dash_tx import (to_compact_size, to_varbytes, serialize_ip, str_ip,
                       service_to_ip_port, TxOutPoint, read_uint16_nbo,
-                      CTxIn, CTxOut)
+                      CTxIn, CTxOut, read_net_info)
 from .transaction import Transaction, BCDataStream, SerializationError
 from .util import IntEnumWithCheck, bh2u, bfh
 from .i18n import _
@@ -238,9 +238,37 @@ class DeletedQuorum(namedtuple('DeletedQuorum', 'llmqType quorumHash')):
         return DeletedQuorum(llmqType, quorumHash)
 
 
+def _serialize_net_info(addresses):
+    # Core ExtNetInfo v1 maps each purpose to an ordered list of endpoints.
+    purposes = ('core_p2p', 'platform_p2p', 'platform_https')
+    if not addresses.keys() <= set(purposes):
+        raise SerializationError('Unknown ExtNetInfo purpose')
+    data = bytearray(b'\x01')
+    data.extend(to_compact_size(len(addresses)))
+    for purpose, name in enumerate(purposes):
+        if name not in addresses:
+            continue
+        data.append(purpose)
+        data.extend(to_compact_size(len(addresses[name])))
+        for endpoint in addresses[name]:
+            host, port = endpoint.rsplit(':', 1)
+            try:
+                addr = ip_address(host.strip('[]'))
+            except ValueError:
+                if name != 'platform_https':
+                    raise SerializationError('Unsupported masternode address')
+                data.extend(b'\x02' + to_varbytes(host.encode('ascii')))
+            else:
+                data.extend(b'\x01' + (b'\x01' if addr.version == 4 else b'\x02'))
+                data.extend(to_varbytes(addr.packed))
+            data.extend(pack('>H', int(port)))
+    return bytes(data)
+
+
 class DashSMLEntry(namedtuple('DashSMLEntry',
                               'version proRegTxHash confirmedHash ipAddress port'
-                              ' pubKeyOperator keyIDVoting isValid nType platformHTTPPort platformNodeID')):
+                              ' pubKeyOperator keyIDVoting isValid nType platformHTTPPort platformNodeID netInfo',
+                              defaults=(b'',))):
     '''Class representing Simplified Masternode List entry'''
 
     def __str__(self):
@@ -252,52 +280,68 @@ class DashSMLEntry(namedtuple('DashSMLEntry',
                  bh2u(self.keyIDVoting), self.isValid, self.nType, self.platformHTTPPort, self.platformNodeID))
 
     def as_dict(self):
-        return {
+        host = str_ip(self.ipAddress)
+        if ':' in host:
+            host = f'[{host}]'
+        result = {
             'version': self.version,
             'proRegTxHash': bh2u(self.proRegTxHash[::-1]),
             'confirmedHash': bh2u(self.confirmedHash[::-1]),
-            'service': f'{str_ip(self.ipAddress)}:{self.port}',
+            'service': f'{host}:{self.port}',
             'pubKeyOperator': bh2u(self.pubKeyOperator),
             'votingAddress': hash160_to_p2pkh(self.keyIDVoting),
             'isValid': self.isValid,
             'nType': self.nType,
             'platformHTTPPort': self.platformHTTPPort,
-            'platformNodeID': bh2u(self.platformNodeID) if self.platformNodeID else None,
+            'platformNodeID': bh2u(self.platformNodeID[::-1]) if self.platformNodeID else None,
         }
+
+        if self.version >= 3:
+            result['netInfo'] = bh2u(self.netInfo)
+        return result
 
     @classmethod
     def from_dict(cls, d):
-        version = d['version']
+        version = d['nVersion'] if 'nVersion' in d else d['version']
         proRegTxHash = bfh(d['proRegTxHash'])[::-1]
         confirmedHash = bfh(d['confirmedHash'])[::-1]
-        ipAddress, port = service_to_ip_port(d['service'])
+        addresses = d.get('addresses', {})
+        core = addresses.get('core_p2p') or [d.get('service', '[::]:0')]
+        ipAddress, port = service_to_ip_port(core[0])
+        netInfo = b''
+        if version >= 3:
+            netInfo = bfh(d['netInfo']) if 'netInfo' in d else _serialize_net_info(addresses)
         pubKeyOperator = bfh(d['pubKeyOperator'])
         keyIDVoting = b58_address_to_hash160(d['votingAddress'])[1]
         isValid = d['isValid']
         nType = d['nType']
-        platformHTTPPort = d['platformHTTPPort']
-        platformNodeID = d['platformNodeID']
+        platformHTTPPort = d.get('platformHTTPPort')
+        if addresses.get('platform_https'):
+            platformHTTPPort = int(addresses['platform_https'][0].rsplit(':', 1)[1])
+        platformNodeID = d.get('platformNodeID')
+        if isinstance(platformNodeID, str):
+            platformNodeID = bfh(platformNodeID)[::-1]
         return DashSMLEntry(version, proRegTxHash, confirmedHash, ipAddress,
-                            port, pubKeyOperator, keyIDVoting, isValid, nType, platformHTTPPort, platformNodeID)
+                            port, pubKeyOperator, keyIDVoting, isValid, nType, platformHTTPPort, platformNodeID, netInfo)
 
     def serialize(self, as_hex=False, include_version=False):
         assert len(self.proRegTxHash) == 32
         assert len(self.confirmedHash) == 32
         assert len(self.pubKeyOperator) == 48
         assert len(self.keyIDVoting) == 20
-        ipAddress = serialize_ip(self.ipAddress)
+        service = (self.netInfo if self.version >= 3 else
+                   serialize_ip(self.ipAddress) + pack('>H', self.port))
 
         res = (
            (pack('<H', self.version) if include_version else b'') + # version, only P2P field
             self.proRegTxHash +                         # proRegTxHash
             self.confirmedHash +                        # confirmedHash
-            ipAddress +                                 # ipAddress
-            pack('>H', self.port) +           # port
+            service +
             self.pubKeyOperator +                       # pubKeyOperator
             self.keyIDVoting +                          # keyIDVoting
             pack('B', self.isValid) +         # isValid
             (pack('<H', self.nType) if self.version > 1 else b'') +   # nType
-            (pack('<H', self.platformHTTPPort) if self.version > 1 and self.nType == 1 else b'') + # platformHTTPPort
+            (pack('<H', self.platformHTTPPort) if self.version == 2 and self.nType == 1 else b'') + # platformHTTPPort
             (self.platformNodeID if self.version > 1 and self.nType == 1 else b'')  # platformNodeID
         )
         if as_hex:
@@ -320,8 +364,12 @@ class DashSMLEntry(namedtuple('DashSMLEntry',
         version = vds.read_int16()                      # version
         proRegTxHash = vds.read_bytes(32)               # proRegTxHash
         confirmedHash = vds.read_bytes(32)              # confirmedHash
-        ipAddress = ip_address(vds.read_bytes(16))      # ipAddress
-        port = read_uint16_nbo(vds)                     # port
+        netInfo = b''
+        if version >= 3:
+            netInfo, ipAddress, port, platformHTTPPort = read_net_info(vds)
+        else:
+            ipAddress = ip_address(vds.read_bytes(16))
+            port = read_uint16_nbo(vds)
         pubKeyOperator = vds.read_bytes(48)             # pubKeyOperator
         keyIDVoting = vds.read_bytes(20)                # keyIDVoting
         isValid = vds.read_uchar()                      # isValid
@@ -330,14 +378,14 @@ class DashSMLEntry(namedtuple('DashSMLEntry',
             nType = vds.read_int16()                    # nType
 
             if nType == 1:
-                platformHTTPPort = vds.read_uint16()    # platformHTTPPort
-                platformNodeID = vds.read_bytes(20)     # proRegTxHash
+                if version == 2:
+                    platformHTTPPort = vds.read_uint16()
+                platformNodeID = vds.read_bytes(20)
 
-        # isValid
         if alone_data and vds.can_read_more():
             raise SerializationError(f'{cls}: extra junk at the end')
         return DashSMLEntry(version, proRegTxHash, confirmedHash, ipAddress,
-                            port, pubKeyOperator, keyIDVoting, isValid, nType, platformHTTPPort, platformNodeID)
+                            port, pubKeyOperator, keyIDVoting, isValid, nType, platformHTTPPort, platformNodeID, netInfo)
 
 
 class DashInventory(namedtuple('DashInventory', 'type hash')):

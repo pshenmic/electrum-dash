@@ -33,7 +33,8 @@ from .dash_tx import (
     TxOutPoint, ProTxService, DashProRegTx, DashProUpServTx,
     DashProUpRegTx, DashProUpRevTx,
     SPEC_PRO_REG_TX, SPEC_PRO_UP_SERV_TX,
-    SPEC_PRO_UP_REG_TX, SPEC_PRO_UP_REV_TX, str_ip
+    SPEC_PRO_UP_REG_TX, SPEC_PRO_UP_REV_TX, SPEC_PRO_DIS_TX,
+    SPEC_PRO_UP_SHARE_TX, SPEC_PRO_UP_SHARED_REG_TX, str_ip
 )
 from .util import bfh, bh2u
 from .json_db import StoredDict
@@ -44,7 +45,10 @@ PROTX_TX_TYPES = [
     SPEC_PRO_REG_TX,
     SPEC_PRO_UP_SERV_TX,
     SPEC_PRO_UP_REG_TX,
-    SPEC_PRO_UP_REV_TX
+    SPEC_PRO_UP_REV_TX,
+    SPEC_PRO_DIS_TX,
+    SPEC_PRO_UP_SHARE_TX,
+    SPEC_PRO_UP_SHARED_REG_TX,
 ]
 
 

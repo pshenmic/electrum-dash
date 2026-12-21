@@ -85,6 +85,22 @@ CB_TX_V2_D = {
     'assetLockedAmount': 0,
 }
 
+# Mainnet block 2592326, after the v24 activation.
+CB_TX_V4 = (
+    '030005000100000000000000000000000000000000000000000000000000000000000000'
+    '00ffffffff2603468e27194d696e656420627920416e74506f6f6c207e000b03473b46a7'
+    '0000cc6c576e0100ffffffff041b6fc10200000000016af9dc3904000000001976a91489'
+    '7c151a6aa235b7880fb7d34dacaca178ca039588ac36135e00000000001976a914833cb9'
+    'ad964555c78050ae92b685de5c32200fc988acc41f7302000000001976a9140bc7294477'
+    '53bb2b0fbda9a555a30ca3aee7aecb88ac00000000cf0400468e2700cfff8f920e4371e2'
+    'aa67d90146fc9ff1b80071903e8ef9c57a3c2efbf6d8621fdf889d5ad01c5e3cbedd13d8'
+    '338fe5671182f975e7627e6532d37a86ea202bd90199e0b7562a2d142f58790a1922d282'
+    'e8a83c080485b0722b532927e6cb4f84d01ab44c85f9d2825069246f489d79330d0e127f'
+    'e7a0a63fa4b6ff258a6a9391288952d28697f0205f1505544f94b6f8e417455a7d41962f'
+    '91d8e468c494f3d0ac2bc9832bd109000000000000000000000000000000000000000000'
+    '00000000000000000000000000'
+)
+
 CB_TX_V3 = (
     '0300050001000000000000000000000000000000000000000000000000000000000000'
     '0000ffffffff06035cbe0d0101ffffffff0397f4e127000000001976a914c69a0bda7d'
@@ -347,6 +363,31 @@ class TestDashTx(SequentialTestCase):
 
 
 class TestDashSpecTxSerialization(SequentialTestCase):
+
+    def test_coinbase_v4(self):
+        tx = transaction.Transaction(CB_TX_V4)
+        assert tx.txid() == '57c7af13207e70e24354ba07a84a945ff3696e17a4d3c6ecdf3d1cf09c5c5a84'
+        assert tx.extra_payload.height == 2592326
+        assert tx.extra_payload.merkleRootAssetUnlocks == bytes(32)
+        assert tx.serialize_to_network() == CB_TX_V4
+        root = bytes(range(32))
+        tx.extra_payload.merkleRootAssetUnlocks = root
+        assert tx.serialize_to_network() == CB_TX_V4[:-64] + root.hex()
+        with self.assertRaises(transaction.SerializationError):
+            transaction.Transaction(CB_TX_V4[:-2]).deserialize()
+
+    def test_asset_unlock_stable_txid(self):
+        from electrum_dash.crypto import sha256d
+
+        prefix = '030009000001010000000000000001510000000091'
+        for version in ('01', '02'):
+            body = prefix + version + '01' * 8 + '02' * 4
+            raw = body + 'ab' * 132
+            tx = transaction.Transaction(raw)
+            expected = raw if version == '01' else body + '00' * 132
+            assert tx.txid() == sha256d(bfh(expected))[::-1].hex()
+            assert tx.serialize_to_network() == raw
+
 
     def setUp(self):
         super().setUp()
