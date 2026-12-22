@@ -1,4 +1,4 @@
-Dash Electrum - Lightweight Dash wallet (4.1.7.7)
+Dash Electrum - Lightweight Dash wallet (4.1.8.3)
 =====================================
 
 ::
@@ -14,8 +14,14 @@ Dash Electrum - Lightweight Dash wallet (4.1.7.7)
 Downloading binary
 ~~~~~~~~~~~~~~~
 
-Head over to the `Releases <https://github.com/pshenmic/electrum-dash>`_ section and download latest stable release according your system architecture.
+Download the latest stable version from the `Releases page <https://github.com/pshenmic/electrum-dash/releases>`_.
 
+On macOS, open **Apple menu > About This Mac** to check your model.
+
+* For an Apple M-series chip, download ``macosx-arm64.dmg``. It runs without Rosetta.
+* For an Intel processor, download ``macosx-x86_64.dmg``.
+
+The verification examples below use the Apple silicon filename. Use the filename of your download.
 
 Verifying release
 ~~~~~~~~~~~~~~~
@@ -24,13 +30,13 @@ Download .asc signature file and place it in the same folder with your downloade
 
 ::
 
-    gpg --verify Dash-Electrum-4.1.7.7-macosx.dmg.asc Dash-Electrum-4.1.7.7-macosx.dmg
+    gpg --verify Dash-Electrum-4.1.8.3-macosx-arm64.dmg.asc Dash-Electrum-4.1.8.3-macosx-arm64.dmg
 
 Alternatively, you can verify SHA256CHECKSUMS file, and compare the integrity of your binary file via sha256sum command
 
 ::
 
-    echo "<sha256sum> Dash-Electrum-4.1.7.7-macosx.dmg" | sha256sum -c
+    echo "<sha256sum> Dash-Electrum-4.1.8.3-macosx-arm64.dmg" | sha256sum -c
 
 Installing
 ~~~~~~~~~~~~~~~

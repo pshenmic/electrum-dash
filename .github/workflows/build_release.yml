@@ -56,9 +56,19 @@ jobs:
 
   build_osx:
     needs: create_release
-    runs-on: macos-15-intel
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    env:
+      EXPECTED_ARCH: ${{ matrix.arch }}
     if: ${{ inputs.target_os == 'All' || inputs.target_os == 'macOS' }}
-    name: create release for macOS
+    name: create release for macOS (${{ matrix.arch }})
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -68,11 +78,6 @@ jobs:
           source ./contrib/dash/electrum_dash_version_env.sh
           echo "pkg_ver=${DASH_ELECTRUM_VERSION}" >> "$GITHUB_OUTPUT"
       - name: Prepare build
-        env:
-          DASH_ELECTRUM_VERSION: ${{ steps.set_vars.outputs.pkg_ver }}
-          ARCHFLAGS: "-arch x86_64"
-          CFLAGS: "-arch x86_64 -I/usr/local/include"
-          LDFLAGS: "-arch x86_64 -L/usr/local/lib -liconv"
         run: |
           ./contrib/dash/actions/install-osx.sh
       - name: Build dmg
@@ -86,8 +91,8 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tag: ${{ inputs.tag }}
-          asset_path: dist/Dash-Electrum-${{ steps.set_vars.outputs.pkg_ver }}-macosx.dmg
-          asset_name: Dash-Electrum-${{ steps.set_vars.outputs.pkg_ver }}-macosx.dmg
+          asset_path: dist/Dash-Electrum-${{ steps.set_vars.outputs.pkg_ver }}-macosx-${{ matrix.arch }}.dmg
+          asset_name: Dash-Electrum-${{ steps.set_vars.outputs.pkg_ver }}-macosx-${{ matrix.arch }}.dmg
 
   build_apk:
     needs: create_release
